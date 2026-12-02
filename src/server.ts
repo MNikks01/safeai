@@ -1,11 +1,13 @@
 import { createApp } from './app';
+import { createVerifier } from './auth/jwt';
 import { config } from './config';
 import { openDatabase } from './db/database';
 import { logger } from './observability/logger';
 
 async function main(): Promise<void> {
+  const verifyToken = createVerifier(config.jwt); // throws before the DB is touched
   const db = await openDatabase({ connectionString: config.databaseUrl, max: config.dbPoolMax });
-  const server = createApp(db).listen(config.port, () => {
+  const server = createApp(db, verifyToken).listen(config.port, () => {
     logger.info({ port: config.port, dbPoolMax: config.dbPoolMax }, 'wallet API listening');
   });
 

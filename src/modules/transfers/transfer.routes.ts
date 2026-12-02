@@ -10,6 +10,7 @@ import {
 } from '../../observability/metrics';
 import { fingerprint, readIdempotencyKey, runIdempotent } from '../idempotency';
 import { AppError } from '../../utils/errors';
+import { userIdOf } from '../../auth/jwt';
 import { transfer } from './transfer.service';
 
 const transferBodySchema = z.strictObject({
@@ -37,12 +38,17 @@ export function transferRouter(db: Db): Router {
     const { fromAccountId, toAccountId, amount } = parseOrThrow(transferBodySchema, req.body);
     const input = { fromAccountId, toAccountId, amount };
 
+    const userId = userIdOf(res);
     const result = await runIdempotent(
       db,
       'transfer',
+      userId,
       key,
       fingerprint('transfer', input),
-      async (tx) => ({ status: 201, body: { ...(await transfer(tx, input)), currency: CURRENCY } }),
+      async (tx) => ({
+        status: 201,
+        body: { ...(await transfer(tx, input, userId)), currency: CURRENCY },
+      }),
     );
 
     // Counted after runIdempotent returns, i.e. after the transaction committed.

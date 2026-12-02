@@ -133,6 +133,28 @@ acquire wait climbs or `waiting` stays above 0 while Postgres has headroom, rais
 `DB_POOL_MAX`. If transaction duration climbs, Postgres itself is the bottleneck: tune it,
 add PgBouncer, or move reads to a replica.
 
+## Authentication
+
+Every route except `/health` needs `Authorization: Bearer <JWT>`. The API only verifies tokens;
+issuing them is the identity provider's job.
+
+- **Verification** (`jose`): signature, `iss` = `JWT_ISSUER`, `aud` = `JWT_AUDIENCE`, `exp`
+  (30s clock tolerance), and `sub` must be present. Algorithms are pinned per key type, so
+  `alg: none` and HS256/RS256 confusion are rejected.
+- **Keys:** set exactly one of `JWT_JWKS_URL` (production: the provider's JWKS, RS256/ES256,
+  cached and refetched on key rotation) or `JWT_SECRET` (local dev: HS256, at least 32 bytes).
+  With neither, both, or no issuer/audience, the server refuses to start.
+- **Ownership:** `sub` is the user id. An account belongs to the user who created it. Balance,
+  deposit, and transfer-from require ownership; anyone else gets `404 ACCOUNT_NOT_FOUND`, the
+  same as a missing account, so ids cannot be probed. Transfers _to_ any existing account are
+  allowed (paying someone).
+- **Idempotency keys** are per user, so two users choosing the same key never collide.
+- Rejections return `401 UNAUTHORIZED` with `WWW-Authenticate: Bearer`. The reason (expired,
+  bad signature, …) is logged, never returned. The token itself is redacted from logs, and
+  every log line of an authenticated request carries `userId`.
+
+Local token: `npm run token -- alice` (signs with `JWT_SECRET` from `.env`, valid 1h).
+
 ## API
 
 Errors always have the shape `{ "error": { "code": "...", "message": "...", "details"?: [...] } }`.
@@ -196,7 +218,8 @@ Request: `{ "fromAccountId": "acc_A", "toAccountId": "acc_B", "amount": 5000 }`
 | 400    | `VALIDATION_ERROR`       | Missing/extra fields, amount not a positive integer    |
 | 400    | `BAD_REQUEST`            | Malformed JSON                                         |
 | 400    | `SAME_ACCOUNT`           | Transfer source equals destination                     |
-| 404    | `ACCOUNT_NOT_FOUND`      | Account does not exist                                 |
+| 401    | `UNAUTHORIZED`           | Missing, invalid or expired bearer token               |
+| 404    | `ACCOUNT_NOT_FOUND`      | Account does not exist, or belongs to another user     |
 | 409    | `INSUFFICIENT_FUNDS`     | Source balance is lower than the amount                |
 | 409    | `IDEMPOTENCY_KEY_REUSED` | Key already used with a different payload or operation |
 | 409    | `CONSTRAINT_VIOLATION`   | Balance would exceed the maximum (2^53 − 1 paise)      |
@@ -206,12 +229,13 @@ Request: `{ "fromAccountId": "acc_A", "toAccountId": "acc_B", "amount": 5000 }`
 ### Example session
 
 ```bash
-A=$(curl -s -XPOST localhost:3000/accounts | jq -r .id)
-B=$(curl -s -XPOST localhost:3000/accounts | jq -r .id)
-curl -s -XPOST localhost:3000/accounts/$A/deposit -H 'Content-Type: application/json' -d '{"amount":10000}'
-curl -s -XPOST localhost:3000/transfers -H 'Content-Type: application/json' -H 'Idempotency-Key: order-42' \
+AUTH="Authorization: Bearer $(npm run -s token -- alice)"
+A=$(curl -s -XPOST localhost:3000/accounts -H "$AUTH" | jq -r .id)
+B=$(curl -s -XPOST localhost:3000/accounts -H "$AUTH" | jq -r .id)
+curl -s -XPOST localhost:3000/accounts/$A/deposit -H "$AUTH" -H 'Content-Type: application/json' -d '{"amount":10000}'
+curl -s -XPOST localhost:3000/transfers -H "$AUTH" -H 'Content-Type: application/json' -H 'Idempotency-Key: order-42' \
   -d "{\"fromAccountId\":\"$A\",\"toAccountId\":\"$B\",\"amount\":5000}"
-curl -s localhost:3000/accounts/$B/balance
+curl -s localhost:3000/accounts/$B/balance -H "$AUTH"
 ```
 
 ## Design
@@ -283,8 +307,11 @@ Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
 
 - Single Postgres instance: no replication, failover or backups configured.
 - Balances are mutable columns rather than being derived from an append-only double-entry ledger.
-- No authentication or authorization: anyone can move money between any accounts.
-- Idempotency keys are global (not scoped per client) and never expire.
+- Authorization is ownership only: no roles, no admin access, no shared accounts.
+- Deposits are allowed by the account owner with any amount. In a real wallet, money would
+  enter through a payment provider's verified callback, not a user call.
+- Token revocation relies on short expiry; there is no deny-list.
+- Idempotency keys never expire.
 - No withdrawals, transaction history endpoint, or pagination.
 - One currency (INR).
 
@@ -293,4 +320,5 @@ Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
 Replace the mutable balance with a **double-entry ledger**: every movement writes balanced
 debit and credit entries, and balances are derived from (or reconciled against) those entries.
 Add managed Postgres with replicas and point-in-time recovery, versioned migrations (instead of
-startup `CREATE TABLE IF NOT EXISTS`), and per-client authentication with idempotency keys scoped to the client.
+startup `CREATE TABLE IF NOT EXISTS`), deposits through a payment provider's verified webhooks,
+and per-user rate limits.

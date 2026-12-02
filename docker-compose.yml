@@ -36,6 +36,11 @@ services:
       # POSTGRES_PASSWORD must be URL-safe: it is embedded in the connection URL.
       DATABASE_URL: postgres://wallet:${POSTGRES_PASSWORD}@postgres:5432/wallet
       DB_POOL_MAX: 10 # x replicas must stay below Postgres max_connections (100)
+      # Set JWT_JWKS_URL (identity provider) or JWT_SECRET (local HS256), never both.
+      JWT_ISSUER: ${JWT_ISSUER:?set JWT_ISSUER in .env}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:?set JWT_AUDIENCE in .env}
+      JWT_JWKS_URL: ${JWT_JWKS_URL:-}
+      JWT_SECRET: ${JWT_SECRET:-}
       LOG_LEVEL: info
     depends_on:
       postgres: { condition: service_healthy }

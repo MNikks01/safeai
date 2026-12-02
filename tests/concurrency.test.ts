@@ -33,7 +33,7 @@ describe('concurrent transfers', () => {
     // 100 x 200 paise = 20,000 paise requested from 10,000, across 10 real connections.
     const results = await Promise.allSettled(
       Array.from({ length: 100 }, () =>
-        transfer(ctx.db, { fromAccountId: source, toAccountId: sink, amount: 200 }),
+        transfer(ctx.db, { fromAccountId: source, toAccountId: sink, amount: 200 }, 'user-1'),
       ),
     );
 
@@ -61,8 +61,8 @@ describe('concurrent transfers', () => {
     await Promise.all(
       Array.from({ length: 50 }, (_, i) =>
         i % 2 === 0
-          ? transfer(ctx.db, { fromAccountId: a, toAccountId: b, amount: 100 })
-          : transfer(ctx.db, { fromAccountId: b, toAccountId: a, amount: 100 }),
+          ? transfer(ctx.db, { fromAccountId: a, toAccountId: b, amount: 100 }, 'user-1')
+          : transfer(ctx.db, { fromAccountId: b, toAccountId: a, amount: 100 }, 'user-1'),
       ),
     );
 

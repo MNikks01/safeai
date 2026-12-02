@@ -13,12 +13,14 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "check": "npm run typecheck && npm run lint && npm run format:check && npm test",
-    "dashboard": "node deploy/grafana/dashboard.mjs && prettier --write deploy/grafana/dashboards"
+    "dashboard": "node deploy/grafana/dashboard.mjs && prettier --write deploy/grafana/dashboards",
+    "token": "node --env-file=.env --import tsx scripts/token.ts"
   },
   "license": "UNLICENSED",
   "type": "commonjs",
   "dependencies": {
     "express": "^5.3.0",
+    "jose": "^6.2.19",
     "pg": "^8.23.1",
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
@@ -45,6 +47,6 @@
   },
   "private": true,
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12"
   }
 }

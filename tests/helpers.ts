@@ -1,13 +1,41 @@
 import { randomUUID } from 'node:crypto';
+import { SignJWT } from 'jose';
 import pg from 'pg';
 import request from 'supertest';
 import { afterAll, afterEach } from 'vitest';
 import { createApp } from '../src/app';
+import { createVerifier, type JwtConfig } from '../src/auth/jwt';
 import { openDatabase, type DatabaseOptions, type Db } from '../src/db/database';
 
 // Start it with: docker compose up -d postgres
 export const TEST_DATABASE_URL =
   process.env.TEST_DATABASE_URL ?? 'postgres://wallet:wallet@localhost:5432/wallet';
+
+export const TEST_JWT = {
+  issuer: 'https://auth.test',
+  audience: 'wallet-api',
+  secret: 'test-secret-that-is-at-least-32-bytes-long',
+} satisfies JwtConfig;
+
+/** A valid HS256 token for `sub`; options build invalid ones. */
+export async function signToken(
+  sub: string,
+  {
+    secret = TEST_JWT.secret,
+    issuer = TEST_JWT.issuer,
+    audience = TEST_JWT.audience,
+    expiresIn = '5m' as string | number,
+  } = {},
+): Promise<string> {
+  return new SignJWT()
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject(sub)
+    .setIssuer(issuer)
+    .setAudience(audience)
+    .setIssuedAt()
+    .setExpirationTime(expiresIn)
+    .sign(new TextEncoder().encode(secret));
+}
 
 // Every test gets its own schema, so test files can run in parallel against one database.
 const pools: Db[] = [];
@@ -50,8 +78,14 @@ afterAll(async () => {
 
 export async function setup(db?: Db) {
   db ??= await openTestDb();
-  const app = createApp(db);
-  const api = request(app);
+  const app = createApp(db, createVerifier(TEST_JWT));
+
+  /** A client that sends a valid token for `sub` on every request. */
+  async function as(sub: string) {
+    return request.agent(app).set('Authorization', `Bearer ${await signToken(sub)}`);
+  }
+  const api = await as('user-1');
+  const anon = request(app);
 
   async function createAccount(): Promise<string> {
     const res = await api.post('/accounts').expect(201);
@@ -67,7 +101,7 @@ export async function setup(db?: Db) {
     return res.body.balance as number;
   }
 
-  return { db, app, api, createAccount, deposit, balanceOf };
+  return { db, app, api, anon, as, createAccount, deposit, balanceOf };
 }
 
 export type TestContext = Awaited<ReturnType<typeof setup>>;

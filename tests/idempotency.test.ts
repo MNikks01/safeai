@@ -90,7 +90,9 @@ describe('idempotency', () => {
     };
 
     const results = await Promise.all(
-      Array.from({ length: 5 }, () => runIdempotent(db, 'test', 'overlap', 'hash', operation)),
+      Array.from({ length: 5 }, () =>
+        runIdempotent(db, 'test', 'user-1', 'overlap', 'hash', operation),
+      ),
     );
 
     expect(executions).toBe(1);

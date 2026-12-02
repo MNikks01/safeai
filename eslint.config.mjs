@@ -13,6 +13,10 @@ export default tseslint.config(
     },
   },
   {
+    files: ['scripts/**/*.ts'],
+    languageOptions: { globals: { console: 'readonly', process: 'readonly' } },
+  },
+  {
     files: ['deploy/**/*.mjs'],
     languageOptions: { globals: { URL: 'readonly', console: 'readonly' } },
   },

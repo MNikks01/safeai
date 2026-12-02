@@ -40,18 +40,21 @@ export function fingerprint(operation: string, payload: Record<string, unknown>)
 export async function runIdempotent(
   db: Db,
   operationName: string,
+  userId: string,
   key: string | undefined,
   requestHash: string,
   operation: (tx: Queryable) => Promise<StoredResponse>,
 ): Promise<StoredResponse & { replayed: boolean }> {
   if (key === undefined) return { ...(await operation(db)), replayed: false };
 
+  // Keys are per user: two users choosing the same key never collide or see each other's response.
+  const scopedKey = JSON.stringify([userId, key]);
   return runTransaction(db, operationName, async (tx) => {
     // A hash collision only makes two unrelated keys queue behind each other.
-    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [scopedKey]);
     const { rows } = await tx.query<IdempotencyRow>(
       'SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE key = $1',
-      [key],
+      [scopedKey],
     );
     const existing = rows[0];
 
@@ -72,7 +75,13 @@ export async function runIdempotent(
     const response = await operation(tx);
     await tx.query(
       'INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at) VALUES ($1, $2, $3, $4, $5)',
-      [key, requestHash, response.status, JSON.stringify(response.body), new Date().toISOString()],
+      [
+        scopedKey,
+        requestHash,
+        response.status,
+        JSON.stringify(response.body),
+        new Date().toISOString(),
+      ],
     );
     return { ...response, replayed: false };
   });

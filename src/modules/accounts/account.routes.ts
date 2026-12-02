@@ -9,6 +9,7 @@ import {
   idempotentReplaysTotal,
 } from '../../observability/metrics';
 import { fingerprint, readIdempotencyKey, runIdempotent } from '../idempotency';
+import { userIdOf } from '../../auth/jwt';
 import { createAccount, deposit, getAccount } from './account.service';
 
 const depositBodySchema = z.strictObject({ amount: amountSchema });
@@ -17,13 +18,13 @@ export function accountRouter(db: Db): Router {
   const router = Router();
 
   router.post('/', async (req, res) => {
-    const account = await createAccount(db);
+    const account = await createAccount(db, userIdOf(res));
     req.log.info({ event: 'account.created', accountId: account.id }, 'account created');
     res.status(201).json({ ...account, currency: CURRENCY });
   });
 
   router.get('/:accountId/balance', async (req, res) => {
-    const account = await getAccount(db, req.params.accountId);
+    const account = await getAccount(db, req.params.accountId, userIdOf(res));
     res.json({ accountId: account.id, balance: account.balance, currency: CURRENCY });
   });
 
@@ -32,13 +33,15 @@ export function accountRouter(db: Db): Router {
     const key = readIdempotencyKey(req);
     const { amount } = parseOrThrow(depositBodySchema, req.body);
 
+    const userId = userIdOf(res);
     const result = await runIdempotent(
       db,
       'deposit',
+      userId,
       key,
       fingerprint('deposit', { accountId, amount }),
       async (tx) => {
-        const record = await deposit(tx, accountId, amount);
+        const record = await deposit(tx, accountId, userId, amount);
         return {
           status: 201,
           body: {
