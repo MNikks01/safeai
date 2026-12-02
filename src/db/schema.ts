@@ -20,6 +20,14 @@ CREATE TABLE IF NOT EXISTS deposits (
 );
 CREATE INDEX IF NOT EXISTS deposits_account_id_idx ON deposits (account_id);
 
+CREATE TABLE IF NOT EXISTS withdrawals (
+  id         TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL REFERENCES accounts(id),
+  amount     BIGINT NOT NULL CHECK (amount > 0),
+  created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS withdrawals_account_id_idx ON withdrawals (account_id);
+
 CREATE TABLE IF NOT EXISTS transfers (
   id              TEXT PRIMARY KEY,
   from_account_id TEXT NOT NULL REFERENCES accounts(id),

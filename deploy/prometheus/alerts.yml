@@ -6,7 +6,7 @@ groups:
         expr: max(wallet_ledger_drift_paise) != 0
         labels: { severity: critical }
         annotations:
-          summary: 'Money was created or destroyed: SUM(balances) - SUM(deposits) = {{ $value }}'
+          summary: 'Money was created or destroyed: SUM(balances) - (SUM(deposits) - SUM(withdrawals)) = {{ $value }}'
 
   - name: availability
     rules:

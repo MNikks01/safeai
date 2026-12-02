@@ -80,6 +80,16 @@ export const depositedPaiseTotal = new client.Counter({
   help: 'Sum of committed deposit amounts in paise',
 });
 
+export const withdrawalsTotal = new client.Counter({
+  name: 'wallet_withdrawals_total',
+  help: 'Committed withdrawals',
+});
+
+export const withdrawnPaiseTotal = new client.Counter({
+  name: 'wallet_withdrawn_paise_total',
+  help: 'Sum of committed withdrawal amounts in paise',
+});
+
 export const idempotentReplaysTotal = new client.Counter({
   name: 'wallet_idempotent_replays_total',
   help: 'Requests answered from a stored Idempotency-Key response',
@@ -96,6 +106,7 @@ const DB_GAUGES = [
   'wallet_ledger_drift_paise',
   'wallet_total_balance_paise',
   'wallet_total_deposits_paise',
+  'wallet_total_withdrawals_paise',
   'wallet_accounts',
   'wallet_db_size_bytes',
   'wallet_db_pool_connections',
@@ -111,6 +122,7 @@ export function registerDbGauges(db: Db): void {
   type Snapshot = {
     balances: number;
     deposits: number;
+    withdrawals: number;
     accounts: number;
     bytes: number;
     pool: { total: number; idle: number; waiting: number };
@@ -126,6 +138,7 @@ export function registerDbGauges(db: Db): void {
         const { rows } = await db.query<Omit<Snapshot, 'pool'>>(
           `SELECT (SELECT COALESCE(SUM(balance), 0) FROM accounts)::bigint AS balances,
                   (SELECT COALESCE(SUM(amount), 0) FROM deposits)::bigint AS deposits,
+                  (SELECT COALESCE(SUM(amount), 0) FROM withdrawals)::bigint AS withdrawals,
                   (SELECT COUNT(*) FROM accounts) AS accounts,
                   pg_database_size(current_database()) AS bytes`,
         );
@@ -135,13 +148,14 @@ export function registerDbGauges(db: Db): void {
       }
     })());
 
-  // Reconciliation: transfers must never change SUM(balances), so drift must always be 0.
+  // Reconciliation: money enters only by deposit and leaves only by withdrawal; transfers
+  // move it between accounts. So drift must always be 0.
   new client.Gauge({
     name: 'wallet_ledger_drift_paise',
-    help: 'SUM(account balances) - SUM(deposits); must always be 0',
+    help: 'SUM(account balances) - (SUM(deposits) - SUM(withdrawals)); must always be 0',
     async collect() {
       const t = await snapshot();
-      this.set(t.balances - t.deposits);
+      this.set(t.balances - (t.deposits - t.withdrawals));
     },
   });
   new client.Gauge({
@@ -156,6 +170,13 @@ export function registerDbGauges(db: Db): void {
     help: 'SUM(deposits): all money that entered the system',
     async collect() {
       this.set((await snapshot()).deposits);
+    },
+  });
+  new client.Gauge({
+    name: 'wallet_total_withdrawals_paise',
+    help: 'SUM(withdrawals): all money that left the system',
+    async collect() {
+      this.set((await snapshot()).withdrawals);
     },
   });
   new client.Gauge({

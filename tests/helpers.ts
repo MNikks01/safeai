@@ -115,7 +115,10 @@ export async function moneySupply(db: Db): Promise<{ balances: number; deposits:
   return rows[0] ?? { balances: 0, deposits: 0 };
 }
 
-export async function countRows(db: Db, table: 'transfers' | 'deposits'): Promise<number> {
+export async function countRows(
+  db: Db,
+  table: 'transfers' | 'deposits' | 'withdrawals',
+): Promise<number> {
   const { rows } = await db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`);
   return rows[0]?.n ?? 0;
 }

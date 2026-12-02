@@ -7,12 +7,22 @@ import {
   depositedPaiseTotal,
   depositsTotal,
   idempotentReplaysTotal,
+  withdrawalsTotal,
+  withdrawnPaiseTotal,
 } from '../../observability/metrics';
+import { parsePageQuery } from '../../utils/pagination';
 import { fingerprint, readIdempotencyKey, runIdempotent } from '../idempotency';
 import { userIdOf } from '../../auth/jwt';
-import { createAccount, deposit, getAccount } from './account.service';
+import {
+  createAccount,
+  deposit,
+  getAccount,
+  listAccounts,
+  listTransactions,
+  withdraw,
+} from './account.service';
 
-const depositBodySchema = z.strictObject({ amount: amountSchema });
+const amountBodySchema = z.strictObject({ amount: amountSchema });
 
 export function accountRouter(db: Db): Router {
   const router = Router();
@@ -23,6 +33,23 @@ export function accountRouter(db: Db): Router {
     res.status(201).json({ ...account, currency: CURRENCY });
   });
 
+  router.get('/', async (req, res) => {
+    const page = await listAccounts(db, userIdOf(res), parsePageQuery(req.query));
+    res.json({
+      items: page.items.map((a) => ({ ...a, currency: CURRENCY })),
+      nextCursor: page.nextCursor,
+    });
+  });
+
+  router.get('/:accountId/transactions', async (req, res) => {
+    const { accountId } = req.params;
+    const page = await listTransactions(db, accountId, userIdOf(res), parsePageQuery(req.query));
+    res.json({
+      items: page.items.map((t) => ({ ...t, currency: CURRENCY })),
+      nextCursor: page.nextCursor,
+    });
+  });
+
   router.get('/:accountId/balance', async (req, res) => {
     const account = await getAccount(db, req.params.accountId, userIdOf(res));
     res.json({ accountId: account.id, balance: account.balance, currency: CURRENCY });
@@ -31,7 +58,7 @@ export function accountRouter(db: Db): Router {
   router.post('/:accountId/deposit', async (req, res) => {
     const { accountId } = req.params;
     const key = readIdempotencyKey(req);
-    const { amount } = parseOrThrow(depositBodySchema, req.body);
+    const { amount } = parseOrThrow(amountBodySchema, req.body);
 
     const userId = userIdOf(res);
     const result = await runIdempotent(
@@ -64,6 +91,46 @@ export function accountRouter(db: Db): Router {
       depositsTotal.inc();
       depositedPaiseTotal.inc(amount);
       req.log.info({ event: 'deposit.completed', accountId, amount }, 'deposit completed');
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  router.post('/:accountId/withdraw', async (req, res) => {
+    const { accountId } = req.params;
+    const key = readIdempotencyKey(req);
+    const { amount } = parseOrThrow(amountBodySchema, req.body);
+    const userId = userIdOf(res);
+
+    const result = await runIdempotent(
+      db,
+      'withdraw',
+      userId,
+      key,
+      fingerprint('withdraw', { accountId, amount }),
+      async (tx) => {
+        const record = await withdraw(tx, accountId, userId, amount);
+        return {
+          status: 201,
+          body: {
+            withdrawalId: record.id,
+            accountId: record.accountId,
+            amount: record.amount,
+            balance: record.balance,
+            currency: CURRENCY,
+            createdAt: record.createdAt,
+          },
+        };
+      },
+    );
+
+    // Counted after runIdempotent returns, i.e. after the transaction committed.
+    if (result.replayed) {
+      idempotentReplaysTotal.inc({ operation: 'withdraw' });
+      res.set('Idempotent-Replayed', 'true');
+    } else {
+      withdrawalsTotal.inc();
+      withdrawnPaiseTotal.inc(amount);
+      req.log.info({ event: 'withdrawal.completed', accountId, amount }, 'withdrawal completed');
     }
     res.status(result.status).json(result.body);
   });

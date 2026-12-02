@@ -989,7 +989,7 @@
     },
     {
       "id": 31,
-      "title": "Reconciliation: total balance vs total deposits (₹)",
+      "title": "Reconciliation: total balance vs deposits − withdrawals (₹)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -1022,8 +1022,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(wallet_total_deposits_paise) / 100",
-          "legendFormat": "SUM(deposits)"
+          "expr": "(max(wallet_total_deposits_paise) - max(wallet_total_withdrawals_paise)) / 100",
+          "legendFormat": "SUM(deposits) − SUM(withdrawals)"
         }
       ]
     },
@@ -1064,6 +1064,15 @@
           },
           "expr": "sum(rate(wallet_deposited_paise_total[1m])) * 60 / 100",
           "legendFormat": "deposited"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(rate(wallet_withdrawn_paise_total[1m])) * 60 / 100",
+          "legendFormat": "withdrawn"
         }
       ]
     },

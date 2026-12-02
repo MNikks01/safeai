@@ -41,6 +41,8 @@ export async function openDatabase(opts: DatabaseOptions): Promise<Db> {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Waiting for another replica's init is expected; the request-path lock_timeout does not apply.
+    await client.query("SET LOCAL lock_timeout = '60s'");
     await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_ID]);
     if (opts.schema) await client.query(`CREATE SCHEMA IF NOT EXISTS "${opts.schema}"`);
     await client.query(SCHEMA_SQL);

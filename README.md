@@ -102,28 +102,29 @@ response). Health and metrics polling is not logged.
 
 **Metrics** (`prom-client`; Grafana rows follow this table):
 
-| Area     | Signal                        | Metric / query                                                                                       |
-| -------- | ----------------------------- | ---------------------------------------------------------------------------------------------------- |
-| API      | Request count by endpoint     | `http_request_duration_seconds_count{method,route,status}`                                           |
-| API      | Error rate (4xx / 5xx)        | same, filtered by `status`                                                                           |
-| API      | P50 / P95 / P99 latency       | `histogram_quantile` over `http_request_duration_seconds_bucket`                                     |
-| API      | Active requests               | `http_requests_in_flight`                                                                            |
-| Node.js  | Event loop lag / utilization  | `nodejs_eventloop_lag_p99_seconds`, `nodejs_eventloop_utilization`                                   |
-| Node.js  | CPU (also as % of limit)      | `process_cpu_seconds_total`                                                                          |
-| Node.js  | Heap and RSS                  | `nodejs_heap_size_used_bytes`, `process_resident_memory_bytes`                                       |
-| Node.js  | GC duration                   | `nodejs_gc_duration_seconds{kind}`                                                                   |
-| Database | Pool acquire wait             | `wallet_db_pool_acquire_seconds{operation}`                                                          |
-| Database | Transaction duration          | `wallet_db_transaction_duration_seconds{operation,outcome}`                                          |
-| Database | Commit / rollback count       | `wallet_db_transactions_total{operation,outcome}`                                                    |
-| Database | `BUSY` (503) count            | `wallet_db_busy_total{operation}`                                                                    |
-| Database | Pool connections              | `wallet_db_pool_connections{state="total"\|"idle"\|"waiting"}`                                       |
-| Database | Database size                 | `wallet_db_size_bytes`                                                                               |
-| Wallet   | Successful / failed transfers | `wallet_transfers_total{outcome="success"\|<error code>}`                                            |
-| Wallet   | Insufficient funds rejections | `wallet_transfers_total{outcome="insufficient_funds"}`                                               |
-| Wallet   | Idempotency replays           | `wallet_idempotent_replays_total{operation}`                                                         |
-| Wallet   | Total balance reconciliation  | `wallet_total_balance_paise`, `wallet_total_deposits_paise`, `wallet_ledger_drift_paise` (must be 0) |
-| Scaling  | Replicas up, load per replica | `up{job="wallet-api"}`, requests/s by `instance`                                                     |
-| Scaling  | Load balancer connections     | `nginx_connections_*`, `nginx_http_requests_total` (nginx exporter)                                  |
+| Area     | Signal                        | Metric / query                                                                                                                                                              |
+| -------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API      | Request count by endpoint     | `http_request_duration_seconds_count{method,route,status}`                                                                                                                  |
+| API      | Error rate (4xx / 5xx)        | same, filtered by `status`                                                                                                                                                  |
+| API      | P50 / P95 / P99 latency       | `histogram_quantile` over `http_request_duration_seconds_bucket`                                                                                                            |
+| API      | Active requests               | `http_requests_in_flight`                                                                                                                                                   |
+| Node.js  | Event loop lag / utilization  | `nodejs_eventloop_lag_p99_seconds`, `nodejs_eventloop_utilization`                                                                                                          |
+| Node.js  | CPU (also as % of limit)      | `process_cpu_seconds_total`                                                                                                                                                 |
+| Node.js  | Heap and RSS                  | `nodejs_heap_size_used_bytes`, `process_resident_memory_bytes`                                                                                                              |
+| Node.js  | GC duration                   | `nodejs_gc_duration_seconds{kind}`                                                                                                                                          |
+| Database | Pool acquire wait             | `wallet_db_pool_acquire_seconds{operation}`                                                                                                                                 |
+| Database | Transaction duration          | `wallet_db_transaction_duration_seconds{operation,outcome}`                                                                                                                 |
+| Database | Commit / rollback count       | `wallet_db_transactions_total{operation,outcome}`                                                                                                                           |
+| Database | `BUSY` (503) count            | `wallet_db_busy_total{operation}`                                                                                                                                           |
+| Database | Pool connections              | `wallet_db_pool_connections{state="total"\|"idle"\|"waiting"}`                                                                                                              |
+| Database | Database size                 | `wallet_db_size_bytes`                                                                                                                                                      |
+| Wallet   | Deposits / withdrawals        | `wallet_deposits_total`, `wallet_withdrawals_total`, `wallet_*_paise_total` (amounts)                                                                                       |
+| Wallet   | Successful / failed transfers | `wallet_transfers_total{outcome="success"\|<error code>}`                                                                                                                   |
+| Wallet   | Insufficient funds rejections | `wallet_transfers_total{outcome="insufficient_funds"}`                                                                                                                      |
+| Wallet   | Idempotency replays           | `wallet_idempotent_replays_total{operation}`                                                                                                                                |
+| Wallet   | Total balance reconciliation  | `wallet_total_balance_paise`, `wallet_total_deposits_paise`, `wallet_total_withdrawals_paise`, `wallet_ledger_drift_paise` = balances − (deposits − withdrawals), must be 0 |
+| Scaling  | Replicas up, load per replica | `up{job="wallet-api"}`, requests/s by `instance`                                                                                                                            |
+| Scaling  | Load balancer connections     | `nginx_connections_*`, `nginx_http_requests_total` (nginx exporter)                                                                                                         |
 
 Business counters move only after the transaction commits. Routes are labelled by template
 (`/accounts/:accountId/balance`), never by raw URL, so label cardinality stays bounded.
@@ -199,6 +200,59 @@ Request: `{ "fromAccountId": "acc_A", "toAccountId": "acc_B", "amount": 5000 }`
 }
 ```
 
+### `POST /accounts/:accountId/withdraw` → `201`
+
+Optional header: `Idempotency-Key`. Owner only.
+
+Request: `{ "amount": 3000 }`
+
+```json
+{
+  "withdrawalId": "wdr_…",
+  "accountId": "acc_…",
+  "amount": 3000,
+  "balance": 7000,
+  "currency": "INR",
+  "createdAt": "…"
+}
+```
+
+### `GET /accounts` → `200`
+
+The caller's accounts, newest first. Query: `limit` (1–100, default 20), `cursor`.
+
+```json
+{
+  "items": [{ "id": "acc_…", "balance": 7000, "currency": "INR", "createdAt": "…" }],
+  "nextCursor": "WyIyMDI2LTEy…"
+}
+```
+
+### `GET /accounts/:accountId/transactions` → `200`
+
+Every money movement on one account, newest first. Owner only. Same `limit` / `cursor` query.
+`type` is `deposit`, `withdrawal`, `transfer_in` or `transfer_out`; `counterpartyAccountId` is the
+other account of a transfer and `null` otherwise.
+
+```json
+{
+  "items": [
+    {
+      "id": "txf_…",
+      "type": "transfer_out",
+      "amount": 3000,
+      "counterpartyAccountId": "acc_B",
+      "currency": "INR",
+      "createdAt": "…"
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+**Pagination** is keyset over `(createdAt, id)`: pass `nextCursor` back as `cursor` until it is
+`null`. Unlike `OFFSET`, pages do not skip or repeat items when new rows arrive meanwhile.
+
 ### `GET /accounts/:accountId/balance` → `200`
 
 ```json
@@ -218,9 +272,10 @@ Request: `{ "fromAccountId": "acc_A", "toAccountId": "acc_B", "amount": 5000 }`
 | 400    | `VALIDATION_ERROR`       | Missing/extra fields, amount not a positive integer    |
 | 400    | `BAD_REQUEST`            | Malformed JSON                                         |
 | 400    | `SAME_ACCOUNT`           | Transfer source equals destination                     |
+| 400    | `INVALID_CURSOR`         | `cursor` was not produced by this API                  |
 | 401    | `UNAUTHORIZED`           | Missing, invalid or expired bearer token               |
 | 404    | `ACCOUNT_NOT_FOUND`      | Account does not exist, or belongs to another user     |
-| 409    | `INSUFFICIENT_FUNDS`     | Source balance is lower than the amount                |
+| 409    | `INSUFFICIENT_FUNDS`     | Balance is lower than the transfer/withdrawal amount   |
 | 409    | `IDEMPOTENCY_KEY_REUSED` | Key already used with a different payload or operation |
 | 409    | `CONSTRAINT_VIOLATION`   | Balance would exceed the maximum (2^53 − 1 paise)      |
 | 503    | `BUSY`                   | Database lock wait timed out; safe to retry            |
@@ -312,7 +367,6 @@ Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
   enter through a payment provider's verified callback, not a user call.
 - Token revocation relies on short expiry; there is no deny-list.
 - Idempotency keys never expire.
-- No withdrawals, transaction history endpoint, or pagination.
 - One currency (INR).
 
 ## What I would improve for production

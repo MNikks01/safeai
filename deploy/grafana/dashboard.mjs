@@ -260,11 +260,14 @@ line(8, [
 ]);
 line(8, [
   {
-    title: 'Reconciliation: total balance vs total deposits (₹)',
+    title: 'Reconciliation: total balance vs deposits − withdrawals (₹)',
     w: 12,
     targets: [
       ['max(wallet_total_balance_paise) / 100', 'SUM(balances)'],
-      ['max(wallet_total_deposits_paise) / 100', 'SUM(deposits)'],
+      [
+        '(max(wallet_total_deposits_paise) - max(wallet_total_withdrawals_paise)) / 100',
+        'SUM(deposits) − SUM(withdrawals)',
+      ],
     ],
   },
   {
@@ -273,6 +276,7 @@ line(8, [
     targets: [
       ['sum(rate(wallet_transferred_paise_total[1m])) * 60 / 100', 'transferred'],
       ['sum(rate(wallet_deposited_paise_total[1m])) * 60 / 100', 'deposited'],
+      ['sum(rate(wallet_withdrawn_paise_total[1m])) * 60 / 100', 'withdrawn'],
     ],
   },
 ]);
