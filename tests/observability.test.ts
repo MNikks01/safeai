@@ -1,11 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import Database from 'better-sqlite3';
+import pg from 'pg';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { openDatabase } from '../src/db/database';
 import { registry } from '../src/observability/metrics';
-import { setup } from './helpers';
+import { newSchema, openTestDb, setup, TEST_DATABASE_URL, type TestContext } from './helpers';
 
 /** Current value of a metric (optionally one label set); `x_count` reads histogram `x`'s count. */
 async function metric(name: string, labels: Record<string, string> = {}): Promise<number> {
@@ -22,12 +18,12 @@ async function metric(name: string, labels: Record<string, string> = {}): Promis
 }
 
 describe('observability', () => {
-  let ctx: ReturnType<typeof setup>;
+  let ctx: TestContext;
   let alice: string;
   let bob: string;
 
   beforeEach(async () => {
-    ctx = setup();
+    ctx = await setup();
     alice = await ctx.createAccount();
     bob = await ctx.createAccount();
     await ctx.deposit(alice, 10000);
@@ -117,16 +113,16 @@ describe('observability', () => {
       .expect(201);
     expect(await metric('wallet_ledger_drift_paise')).toBe(0);
 
-    ctx.db.prepare('UPDATE accounts SET balance = balance + 7 WHERE id = ?').run(bob);
+    await ctx.db.query('UPDATE accounts SET balance = balance + 7 WHERE id = $1', [bob]);
     expect(await metric('wallet_ledger_drift_paise')).toBe(7);
   });
 
-  it('records commits, lock wait and lock hold time for write transactions', async () => {
+  it('records commits, pool wait and duration for write transactions', async () => {
     const commits = await metric('wallet_db_transactions_total', {
       operation: 'deposit',
       outcome: 'commit',
     });
-    const waits = await metric('wallet_db_lock_wait_seconds_count', { operation: 'deposit' });
+    const waits = await metric('wallet_db_pool_acquire_seconds_count', { operation: 'deposit' });
     const holds = await metric('wallet_db_transaction_duration_seconds_count', {
       operation: 'deposit',
       outcome: 'commit',
@@ -137,7 +133,7 @@ describe('observability', () => {
     expect(
       await metric('wallet_db_transactions_total', { operation: 'deposit', outcome: 'commit' }),
     ).toBe(commits + 1);
-    expect(await metric('wallet_db_lock_wait_seconds_count', { operation: 'deposit' })).toBe(
+    expect(await metric('wallet_db_pool_acquire_seconds_count', { operation: 'deposit' })).toBe(
       waits + 1,
     );
     expect(
@@ -159,43 +155,35 @@ describe('observability', () => {
     expect(await metric('http_requests_in_flight')).toBe(0);
   });
 
-  describe('with a file database', () => {
-    let dir: string;
-    beforeEach(() => {
-      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wallet-obs-'));
-      return () => fs.rmSync(dir, { recursive: true, force: true });
-    });
+  it('reports database size and pool connections, without counting its own scrape', async () => {
+    const { text } = await ctx.api.get('/metrics').expect(200);
+    expect(text).toMatch(/^wallet_db_size_bytes [1-9]\d*$/m);
+    expect(text).toMatch(/^wallet_db_pool_connections\{state="total"\} [1-9]\d*$/m);
+    expect(text).toContain('wallet_db_pool_connections{state="waiting"} 0\n');
+  });
 
-    it('reports database and WAL file sizes', async () => {
-      const file = setup(openDatabase(path.join(dir, 'wallet.db')));
-      await file.deposit(await file.createAccount(), 100);
-      expect(await metric('wallet_db_file_bytes', { file: 'db' })).toBeGreaterThan(0);
-      expect(await metric('wallet_db_file_bytes', { file: 'wal' })).toBeGreaterThan(0);
-      file.db.close();
-    });
+  it('returns 503 and counts BUSY when a row lock is held past lock_timeout', async () => {
+    const schema = newSchema();
+    const fast = await setup(await openTestDb(schema, { lockTimeoutMs: 50 }));
+    const id = await fast.createAccount();
 
-    it('returns 503 and counts SQLITE_BUSY when the write lock is held too long', async () => {
-      const dbPath = path.join(dir, 'wallet.db');
-      const file = setup(openDatabase(dbPath));
-      const id = await file.createAccount();
-      file.db.pragma('busy_timeout = 50'); // fail fast instead of waiting 5s
-
-      const blocker = new Database(dbPath);
-      blocker.exec('BEGIN IMMEDIATE'); // another connection holds the write lock
-      const busy = await metric('wallet_db_busy_total', { operation: 'deposit' });
-      try {
-        const res = await file.api
-          .post(`/accounts/${id}/deposit`)
-          .send({ amount: 100 })
-          .expect(503);
-        expect(res.body.error.code).toBe('BUSY');
-        expect(await metric('wallet_db_busy_total', { operation: 'deposit' })).toBe(busy + 1);
-      } finally {
-        blocker.exec('ROLLBACK');
-        blocker.close();
-      }
-      expect(await file.balanceOf(id)).toBe(0);
-      file.db.close();
+    // Another connection holds the account's row lock.
+    const blocker = new pg.Client({
+      connectionString: TEST_DATABASE_URL,
+      options: `-c search_path=${schema}`,
     });
+    await blocker.connect();
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE', [id]);
+    const busy = await metric('wallet_db_busy_total', { operation: 'deposit' });
+    try {
+      const res = await fast.api.post(`/accounts/${id}/deposit`).send({ amount: 100 }).expect(503);
+      expect(res.body.error.code).toBe('BUSY');
+      expect(await metric('wallet_db_busy_total', { operation: 'deposit' })).toBe(busy + 1);
+    } finally {
+      await blocker.query('ROLLBACK');
+      await blocker.end();
+    }
+    expect(await fast.balanceOf(id)).toBe(0);
   });
 });

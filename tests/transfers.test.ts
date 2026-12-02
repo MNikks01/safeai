@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { countRows, moneySupply, setup } from './helpers';
+import { countRows, moneySupply, setup, type TestContext } from './helpers';
 
 describe('transfers', () => {
-  let ctx: ReturnType<typeof setup>;
+  let ctx: TestContext;
   let alice: string;
   let bob: string;
 
   beforeEach(async () => {
-    ctx = setup();
+    ctx = await setup();
     alice = await ctx.createAccount();
     bob = await ctx.createAccount();
     await ctx.deposit(alice, 10000);
@@ -16,8 +16,8 @@ describe('transfers', () => {
   async function expectUnchanged() {
     expect(await ctx.balanceOf(alice)).toBe(10000);
     expect(await ctx.balanceOf(bob)).toBe(0);
-    expect(countRows(ctx.db, 'transfers')).toBe(0);
-    expect(moneySupply(ctx.db)).toEqual({ balances: 10000, deposits: 10000 });
+    expect(await countRows(ctx.db, 'transfers')).toBe(0);
+    expect(await moneySupply(ctx.db)).toEqual({ balances: 10000, deposits: 10000 });
   }
 
   it('transfers money and updates both balances', async () => {
@@ -35,8 +35,8 @@ describe('transfers', () => {
     expect(res.body.id).toMatch(/^txf_/);
     expect(await ctx.balanceOf(alice)).toBe(5000);
     expect(await ctx.balanceOf(bob)).toBe(5000);
-    expect(countRows(ctx.db, 'transfers')).toBe(1);
-    expect(moneySupply(ctx.db)).toEqual({ balances: 10000, deposits: 10000 });
+    expect(await countRows(ctx.db, 'transfers')).toBe(1);
+    expect(await moneySupply(ctx.db)).toEqual({ balances: 10000, deposits: 10000 });
   });
 
   it('allows transferring the exact full balance', async () => {
@@ -99,8 +99,11 @@ describe('transfers', () => {
 
   it('rolls back the debit when a later step in the transaction fails', async () => {
     // Make the final INSERT fail after debit and credit have already run.
-    ctx.db.exec(`CREATE TRIGGER fail_transfer BEFORE INSERT ON transfers
-                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;`);
+    await ctx.db.query(`
+      CREATE FUNCTION fail_transfer() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$;
+      CREATE TRIGGER fail_transfer BEFORE INSERT ON transfers
+        FOR EACH ROW EXECUTE FUNCTION fail_transfer();`);
     const res = await ctx.api
       .post('/transfers')
       .send({ fromAccountId: alice, toAccountId: bob, amount: 5000 })

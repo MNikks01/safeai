@@ -1,4 +1,4 @@
-# One host: nginx load-balances across N API replicas that share one SQLite file,
+# nginx load-balances across N stateless API replicas that share one PostgreSQL database,
 # with Prometheus + Grafana for monitoring.
 #   docker compose up -d --build
 #   docker compose up -d --scale api=5     # scale out / in
@@ -8,6 +8,24 @@ x-logging: &logging # JSON logs on stdout, rotated by Docker
   options: { max-size: '10m', max-file: '3' }
 
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER: wallet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: wallet
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports: ['127.0.0.1:5432:5432'] # localhost only: for tests and psql
+    stop_grace_period: 30s # let Postgres finish a clean shutdown checkpoint
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'wallet', '-d', 'wallet']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build: .
     init: true # tini as PID 1: forwards SIGTERM, reaps zombies
@@ -15,10 +33,12 @@ services:
     logging: *logging
     environment:
       PORT: 3000
-      DATABASE_PATH: /data/wallet.db
+      # POSTGRES_PASSWORD must be URL-safe: it is embedded in the connection URL.
+      DATABASE_URL: postgres://wallet:${POSTGRES_PASSWORD}@postgres:5432/wallet
+      DB_POOL_MAX: 10 # x replicas must stay below Postgres max_connections (100)
       LOG_LEVEL: info
-    volumes:
-      - wallet-data:/data # local volume: SQLite WAL locking needs one host, never NFS
+    depends_on:
+      postgres: { condition: service_healthy }
     read_only: true
     tmpfs: [/tmp]
     stop_grace_period: 15s # longer than the app's 10s forced-shutdown timeout
@@ -90,6 +110,6 @@ services:
     depends_on: [prometheus]
 
 volumes:
-  wallet-data:
+  postgres-data:
   prometheus-data:
   grafana-data:

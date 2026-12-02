@@ -80,17 +80,17 @@ groups:
         expr: sum(increase(wallet_db_busy_total[5m])) > 0
         labels: { severity: warning }
         annotations:
-          summary: SQLite write lock not acquired within busy_timeout (writer saturated)
-      - alert: WriteLockContention
+          summary: Requests failed with 503 (pool exhausted, lock_timeout or statement_timeout)
+      - alert: PoolContention
         expr: |
-          histogram_quantile(0.95, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[5m]))) > 0.05
+          histogram_quantile(0.95, sum by (le) (rate(wallet_db_pool_acquire_seconds_bucket[5m]))) > 0.05
         for: 5m
         labels: { severity: warning }
         annotations:
-          summary: p95 write-lock wait above 50ms; the single SQLite writer is the bottleneck
-      - alert: WalTooLarge
-        expr: max(wallet_db_file_bytes{file="wal"}) > 64 * 1024 * 1024
-        for: 10m
+          summary: p95 wait for a pooled connection above 50ms; raise DB_POOL_MAX or scale Postgres
+      - alert: PoolRequestsWaiting
+        expr: sum(wallet_db_pool_connections{state="waiting"}) > 0
+        for: 5m
         labels: { severity: warning }
         annotations:
-          summary: WAL above 64MiB; checkpoints are not keeping up
+          summary: Requests have been queueing for a database connection for 5 minutes

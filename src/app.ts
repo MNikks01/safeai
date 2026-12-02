@@ -15,8 +15,8 @@ export function createApp(db: Db): express.Express {
   app.use(requestMetrics);
   app.use(express.json({ limit: '10kb' }));
 
-  app.get('/health', (_req, res) => {
-    db.prepare('SELECT 1').get();
+  app.get('/health', async (_req, res) => {
+    await db.query('SELECT 1');
     res.json({ status: 'ok' });
   });
   // Scraped by Prometheus on the internal network; nginx does not expose it publicly.

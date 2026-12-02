@@ -12,14 +12,16 @@ All amounts are **integer paise** (₹1 = 100 paise). Currency is always `INR`.
 
 ## Tech stack
 
-Node.js (>= 20) · TypeScript (strict) · Express 5 · SQLite via better-sqlite3 · Zod · Vitest +
+Node.js (>= 20) · TypeScript (strict) · Express 5 · PostgreSQL via `pg` · Zod · Vitest +
 Supertest · ESLint · Prettier
 
 ## Getting started
 
 ```bash
 npm install
-npm start            # http://localhost:3000, database at ./data/wallet.db
+cp .env.example .env               # then set the passwords
+docker compose up -d postgres      # PostgreSQL on 127.0.0.1:5432
+npm start                          # http://localhost:3000
 ```
 
 Other scripts:
@@ -27,31 +29,34 @@ Other scripts:
 | Command              | What it does                                    |
 | -------------------- | ----------------------------------------------- |
 | `npm run dev`        | Start with file watching                        |
-| `npm test`           | Run the test suite                              |
+| `npm test`           | Run the test suite (needs the Postgres above)   |
 | `npm run check`      | Typecheck + lint + format check + tests         |
 | `npm run build`      | Compile to `dist/`                              |
 | `npm run start:prod` | Run the compiled server (`node dist/server.js`) |
 
 Configuration (environment variables, see `.env.example`):
 
-| Variable        | Default            |
-| --------------- | ------------------ |
-| `PORT`          | `3000`             |
-| `DATABASE_PATH` | `./data/wallet.db` |
+| Variable            | Default                                          |
+| ------------------- | ------------------------------------------------ |
+| `PORT`              | `3000`                                           |
+| `DATABASE_URL`      | `postgres://wallet:wallet@localhost:5432/wallet` |
+| `DB_POOL_MAX`       | `10` (connections per process)                   |
+| `TEST_DATABASE_URL` | same as the `DATABASE_URL` default (tests only)  |
 
-The schema is created on startup (`CREATE TABLE IF NOT EXISTS`), so there is no separate
-migration step.
+The schema is created on startup (`CREATE TABLE IF NOT EXISTS`) under a Postgres advisory lock,
+so replicas starting together do not race. There is no separate migration step. Each test runs
+in its own throwaway schema, so test files run in parallel against one database.
 
 ## Docker and scaling
 
 ```bash
 docker compose up -d --build           # nginx on :8080 + 3 API replicas
 docker compose up -d --scale api=5     # scale out (or in) at any time
-docker compose down                    # data survives in the wallet-data volume
+docker compose down                    # data survives in the postgres-data volume
 ```
 
 ```
-client → nginx :8080 (least_conn, rate limit) → api ×N (non-root, read-only fs) → SQLite on shared volume
+client → nginx :8080 (least_conn, rate limit) → api ×N (non-root, read-only fs, stateless) → PostgreSQL
 ```
 
 - **Load balancing:** nginx re-resolves the `api` service name every 5s (`server api:3000
@@ -61,21 +66,20 @@ resolve`). Replicas added or removed with `--scale` start or stop receiving traf
   protected by `Idempotency-Key`, which works across replicas because the keys live in the
   shared database.
 - **Graceful shutdown:** `init: true` (tini) forwards SIGTERM. The app drains in-flight requests
-  and closes the DB. `stop_grace_period` (15s) is longer than the app's 10s forced-exit timeout.
+  and closes the connection pool. `stop_grace_period` (15s) is longer than the app's 10s forced-exit timeout.
 - **Hardening:** non-root `node` user, read-only root filesystem, CPU/memory limits,
   healthchecks, restart policy, a per-IP rate limit (50 req/s, burst 100, then 429), and
   `nosniff`/`DENY` headers. Only nginx is published to the host.
 
-**Why there is no connection pool:** better-sqlite3 is synchronous and in-process. A second
-connection in the same process could never run while the first is busy, so a pool adds
-overhead and no throughput. One connection per process is the intended design. Throughput
-scales by adding processes (replicas).
+**Connection pool:** each replica holds a `pg` pool (`DB_POOL_MAX`, default 10).
+`DB_POOL_MAX × replicas` must stay below Postgres `max_connections` (100 by default); past
+about 10 replicas, put PgBouncer in front of Postgres. Waiting more than 5s for a connection,
+or more than `lock_timeout` (5s) for a row lock, returns `503 BUSY` instead of hanging.
 
-**Scaling limits (SQLite):** replicas share one database file, so they must run on **one host**
-(local volume, never NFS), and writes stay single-writer. Replicas add capacity for HTTP,
-validation and reads, not parallel writes. Compose also scales manually; it has no autoscaler.
-Real multi-host autoscaling (Kubernetes HPA, ECS) needs a networked database such as
-PostgreSQL with a `pg` connection pool. See "What I would improve".
+**Scaling limits:** the API replicas are stateless, so they scale out freely (Compose scales
+manually; Kubernetes HPA or ECS would autoscale on CPU or event-loop utilization). Postgres is
+a single instance here: one machine, no replica or failover. Writes to the _same_ account
+serialize on its row lock, which bounds throughput for one very hot account.
 
 ## Logging, monitoring and observability
 
@@ -108,12 +112,12 @@ response). Health and metrics polling is not logged.
 | Node.js  | CPU (also as % of limit)      | `process_cpu_seconds_total`                                                                          |
 | Node.js  | Heap and RSS                  | `nodejs_heap_size_used_bytes`, `process_resident_memory_bytes`                                       |
 | Node.js  | GC duration                   | `nodejs_gc_duration_seconds{kind}`                                                                   |
-| Database | Write-lock wait               | `wallet_db_lock_wait_seconds{operation}`                                                             |
+| Database | Pool acquire wait             | `wallet_db_pool_acquire_seconds{operation}`                                                          |
 | Database | Transaction duration          | `wallet_db_transaction_duration_seconds{operation,outcome}`                                          |
 | Database | Commit / rollback count       | `wallet_db_transactions_total{operation,outcome}`                                                    |
-| Database | `SQLITE_BUSY` count           | `wallet_db_busy_total{operation}`                                                                    |
-| Database | Database and WAL size         | `wallet_db_file_bytes{file="db"\|"wal"}`                                                             |
-| Database | Writer utilization            | `sum(rate(wallet_db_transaction_duration_seconds_sum[1m]))` (1 = saturated)                          |
+| Database | `BUSY` (503) count            | `wallet_db_busy_total{operation}`                                                                    |
+| Database | Pool connections              | `wallet_db_pool_connections{state="total"\|"idle"\|"waiting"}`                                       |
+| Database | Database size                 | `wallet_db_size_bytes`                                                                               |
 | Wallet   | Successful / failed transfers | `wallet_transfers_total{outcome="success"\|<error code>}`                                            |
 | Wallet   | Insufficient funds rejections | `wallet_transfers_total{outcome="insufficient_funds"}`                                               |
 | Wallet   | Idempotency replays           | `wallet_idempotent_replays_total{operation}`                                                         |
@@ -124,37 +128,10 @@ response). Health and metrics polling is not logged.
 Business counters move only after the transaction commits. Routes are labelled by template
 (`/accounts/:accountId/balance`), never by raw URL, so label cardinality stays bounded.
 
-**"Connection pool" metrics.** better-sqlite3 has no pool: each replica holds one synchronous
-connection, and SQLite allows one writer per host. The scaling bottleneck is that write lock, so
-the metrics a pool would expose are taken from the lock instead:
-
-| Pool concept      | Here                                                            |
-| ----------------- | --------------------------------------------------------------- |
-| Acquire wait time | `wallet_db_lock_wait_seconds`: time inside `BEGIN IMMEDIATE`    |
-| Connection in use | `wallet_db_transaction_duration_seconds`: lock hold time        |
-| Pool utilization  | writer utilization (lock-held seconds per second, all replicas) |
-| Pool exhausted    | `wallet_db_busy_total`: lock not acquired within `busy_timeout` |
-
-When writer utilization nears 1 or lock wait climbs, more replicas will not help: that is the
-signal to move to PostgreSQL. When event-loop utilization or CPU climbs instead, add replicas.
-
-**Alerts** (`deploy/prometheus/alerts.yml`, 13 rules, visible on Prometheus's Alerts page):
-
-- correctness: `LedgerDrift`
-- availability: `ReplicaDown`, `NoReplicas`, `LoadBalancerDown`
-- API: `HighServerErrorRate` (> 1% 5xx), `HighTransferLatency` (p99 > 250ms)
-- saturation: `EventLoopSaturated`, `HighEventLoopLag`, `CpuNearLimit`, `MemoryNearLimit`
-- database: `DatabaseBusy`, `WriteLockContention` (p95 > 50ms), `WalTooLarge`
-
-The dashboard is generated by `deploy/grafana/dashboard.mjs` (`npm run dashboard`). nginx's own
-errors (429 rate limit, 502/503/504 with no healthy replica) use the API's JSON error format.
-
-**Operations:** structured JSON logs, request/correlation ID, `GET /health`, graceful shutdown
-(see above).
-
-Not included: Alertmanager routing (Slack/PagerDuty), distributed tracing (OpenTelemetry),
-central log storage (Loki/ELK), and per-container cgroup metrics (cAdvisor). CPU and memory
-are shown as a fraction of the compose limits instead.
+**When to scale what.** If event-loop utilization or CPU climbs, add API replicas. If pool
+acquire wait climbs or `waiting` stays above 0 while Postgres has headroom, raise
+`DB_POOL_MAX`. If transaction duration climbs, Postgres itself is the bottleneck: tune it,
+add PgBouncer, or move reads to a replica.
 
 ## API
 
@@ -256,17 +233,18 @@ tests/                        accounts, transfers, idempotency, concurrency
 
 - Routes only parse and validate input, then shape the response. Services own the transactions.
   The SQL is short enough to live in the services, so there is no separate repository layer.
-- `createApp(db)` receives its database, so every test runs against its own in-memory database.
-- SQL is always parameterized (`?` placeholders). Tables are `STRICT`, so SQLite itself rejects
-  non-integer amounts.
+- `createApp(db)` receives its connection pool, so every test runs against its own schema.
+- SQL is always parameterized (`$1` placeholders). Money columns are `BIGINT` with `CHECK`
+  constraints, capped at `Number.MAX_SAFE_INTEGER` so they parse into JS numbers exactly.
 
 ### How atomic transfers work
 
-`transfer()` runs inside `db.transaction(...).immediate()`, which is `BEGIN IMMEDIATE … COMMIT`:
+`transfer()` runs inside one `BEGIN … COMMIT` on a single pooled connection:
 
-1. Check that both accounts exist (404 otherwise).
+1. Lock both account rows: `SELECT id FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE`.
+   A missing row returns 404.
 2. Conditional debit, where the balance check and the update are one statement:
-   `UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?`.
+   `UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND balance >= $1`.
    If it changes 0 rows, the transfer is rejected with `INSUFFICIENT_FUNDS`.
 3. Credit the destination, and verify exactly 1 row changed.
 4. Insert the `transfers` audit row.
@@ -277,25 +255,25 @@ transfer. A test injects a failure at step 4 and checks that the debit from step
 
 ### Concurrency
 
-- better-sqlite3 is synchronous. In one process, each transaction runs to completion before the
-  event loop handles the next request, so two requests cannot interleave inside a transfer.
-- That alone is not relied on. `BEGIN IMMEDIATE` takes SQLite's write lock at the _start_ of
-  the transaction, so writers on other connections or processes wait instead of reading a stale
-  balance. A deferred transaction that upgrades from read to write can fail with
-  `SQLITE_BUSY`; taking the lock up front avoids that. `busy_timeout = 5000` makes waiters
-  queue, and WAL mode keeps reads from blocking.
-- `tests/concurrency.test.ts` checks this two ways: 10 parallel HTTP transfers, and 10 worker
-  threads, each with its **own SQLite connection**, all starting at the same moment. Both assert
-  exact success/rejection counts, final balances, and `SUM(balances) == SUM(deposits)`.
+- Both account rows are locked with `SELECT … FOR UPDATE` before any change, so a second
+  transfer touching either account waits for the first to commit, then reads the new balance.
+- Rows are locked in `id` order. Without that, A→B and B→A running together lock the rows in
+  opposite order and Postgres aborts one with `deadlock detected`.
+- Deposits take the row lock through their `UPDATE … RETURNING balance`.
+- `tests/concurrency.test.ts` checks this three ways: 10 parallel HTTP transfers; 100 transfers
+  over 10 real connections against one source row; and 50 opposite-direction transfers (removing
+  `FOR UPDATE` makes that test fail with `deadlock detected`). The tests assert exact
+  success/rejection counts, final balances, and `SUM(balances) == SUM(deposits)`.
 
 ### Idempotency
 
 Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
 
 - The request fingerprint is a SHA-256 of the operation name plus the validated payload.
-- The key lookup, the money movement and the key insert happen in **one** IMMEDIATE
-  transaction. Concurrent duplicates therefore serialize: the first one commits the operation
-  and the stored response together, and the rest find the key and replay that response.
+- The key lookup, the money movement and the key insert happen in **one** transaction, which
+  first takes `pg_advisory_xact_lock` on the key. Concurrent duplicates therefore queue: the
+  first one commits the operation and the stored response together, and the rest find the key
+  and replay that response.
   Replays carry the `Idempotent-Replayed: true` header.
 - Same key with a different payload or operation returns `409 IDEMPOTENCY_KEY_REUSED`.
 - Failed operations (for example insufficient funds) roll back and store nothing, so the same
@@ -303,8 +281,7 @@ Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
 
 ## Known limitations
 
-- Single SQLite file: one writer at a time, and only one machine. Fine for this scope, but it
-  does not scale horizontally.
+- Single Postgres instance: no replication, failover or backups configured.
 - Balances are mutable columns rather than being derived from an append-only double-entry ledger.
 - No authentication or authorization: anyone can move money between any accounts.
 - Idempotency keys are global (not scoped per client) and never expire.
@@ -315,5 +292,5 @@ Send an `Idempotency-Key` header (1–255 chars) on deposits or transfers.
 
 Replace the mutable balance with a **double-entry ledger**: every movement writes balanced
 debit and credit entries, and balances are derived from (or reconciled against) those entries.
-Run it on PostgreSQL with row-level locking (`SELECT … FOR UPDATE`) and serializable retries,
-and add per-client authentication with idempotency keys scoped to the client.
+Add managed Postgres with replicas and point-in-time recovery, versioned migrations (instead of
+startup `CREATE TABLE IF NOT EXISTS`), and per-client authentication with idempotency keys scoped to the client.

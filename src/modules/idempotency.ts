@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
-import type { Db } from '../db/database';
+import type { Db, Queryable } from '../db/database';
 import { runTransaction } from '../db/transaction';
 import { conflict } from '../utils/errors';
 import { parseOrThrow } from '../utils/validation';
@@ -14,7 +14,7 @@ export interface StoredResponse {
 interface IdempotencyRow {
   request_hash: string;
   response_status: number;
-  response_body: string;
+  response_body: unknown; // JSON column, parsed by pg
 }
 
 const keySchema = z.string().trim().min(1).max(255).optional();
@@ -32,25 +32,28 @@ export function fingerprint(operation: string, payload: Record<string, unknown>)
 
 /**
  * Runs `operation` at most once per key. The key lookup, the operation and the key insert
- * share one IMMEDIATE transaction, so concurrent duplicates serialize: the first commits
- * both the money movement and the key, and later ones replay the stored response.
- * A failed operation rolls back and stores nothing, so the client may retry it.
+ * share one transaction, and a transaction-scoped advisory lock on the key makes concurrent
+ * duplicates queue: the first commits both the money movement and the key, and later ones
+ * replay the stored response. A failed operation rolls back and stores nothing, so the
+ * client may retry it.
  */
-export function runIdempotent(
+export async function runIdempotent(
   db: Db,
   operationName: string,
   key: string | undefined,
   requestHash: string,
-  operation: () => StoredResponse,
-): StoredResponse & { replayed: boolean } {
-  if (key === undefined) return { ...operation(), replayed: false };
+  operation: (tx: Queryable) => Promise<StoredResponse>,
+): Promise<StoredResponse & { replayed: boolean }> {
+  if (key === undefined) return { ...(await operation(db)), replayed: false };
 
-  return runTransaction(db, operationName, () => {
-    const existing = db
-      .prepare(
-        'SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE key = ?',
-      )
-      .get(key) as IdempotencyRow | undefined;
+  return runTransaction(db, operationName, async (tx) => {
+    // A hash collision only makes two unrelated keys queue behind each other.
+    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+    const { rows } = await tx.query<IdempotencyRow>(
+      'SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE key = $1',
+      [key],
+    );
+    const existing = rows[0];
 
     if (existing) {
       if (existing.request_hash !== requestHash) {
@@ -61,20 +64,15 @@ export function runIdempotent(
       }
       return {
         status: existing.response_status,
-        body: JSON.parse(existing.response_body) as unknown,
+        body: existing.response_body,
         replayed: true,
       };
     }
 
-    const response = operation();
-    db.prepare(
-      'INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?)',
-    ).run(
-      key,
-      requestHash,
-      response.status,
-      JSON.stringify(response.body),
-      new Date().toISOString(),
+    const response = await operation(tx);
+    await tx.query(
+      'INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [key, requestHash, response.status, JSON.stringify(response.body), new Date().toISOString()],
     );
     return { ...response, replayed: false };
   });

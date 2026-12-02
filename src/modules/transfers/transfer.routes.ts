@@ -21,9 +21,9 @@ const transferBodySchema = z.strictObject({
 export function transferRouter(db: Db): Router {
   const router = Router();
 
-  router.post('/', (req, res) => {
+  router.post('/', async (req, res) => {
     try {
-      handleTransfer(req, res);
+      await handleTransfer(req, res);
     } catch (err) {
       transfersTotal.inc({
         outcome: err instanceof AppError ? err.code.toLowerCase() : 'internal_error',
@@ -32,15 +32,18 @@ export function transferRouter(db: Db): Router {
     }
   });
 
-  function handleTransfer(req: Request, res: Response): void {
+  async function handleTransfer(req: Request, res: Response): Promise<void> {
     const key = readIdempotencyKey(req);
     const { fromAccountId, toAccountId, amount } = parseOrThrow(transferBodySchema, req.body);
     const input = { fromAccountId, toAccountId, amount };
 
-    const result = runIdempotent(db, 'transfer', key, fingerprint('transfer', input), () => ({
-      status: 201,
-      body: { ...transfer(db, input), currency: CURRENCY },
-    }));
+    const result = await runIdempotent(
+      db,
+      'transfer',
+      key,
+      fingerprint('transfer', input),
+      async (tx) => ({ status: 201, body: { ...(await transfer(tx, input)), currency: CURRENCY } }),
+    );
 
     // Counted after runIdempotent returns, i.e. after the transaction committed.
     if (result.replayed) {

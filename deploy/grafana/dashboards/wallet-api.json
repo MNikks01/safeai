@@ -649,7 +649,7 @@
     {
       "id": 20,
       "type": "row",
-      "title": "Database (SQLite: one connection per replica, one writer per host)",
+      "title": "Database (PostgreSQL: one connection pool per replica)",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -661,7 +661,7 @@
     },
     {
       "id": 21,
-      "title": "Write-lock wait P50 / P95 / P99 (\"pool wait\")",
+      "title": "Pool acquire wait P50 / P95 / P99",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -687,7 +687,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.5, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[1m])))",
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(wallet_db_pool_acquire_seconds_bucket[1m])))",
           "legendFormat": "p50"
         },
         {
@@ -696,7 +696,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[1m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(wallet_db_pool_acquire_seconds_bucket[1m])))",
           "legendFormat": "p95"
         },
         {
@@ -705,7 +705,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[1m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(wallet_db_pool_acquire_seconds_bucket[1m])))",
           "legendFormat": "p99"
         }
       ]
@@ -778,7 +778,7 @@
     },
     {
       "id": 24,
-      "title": "SQLITE_BUSY per s (\"pool exhausted\")",
+      "title": "BUSY per s (pool exhausted / lock or statement timeout)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -811,7 +811,7 @@
     },
     {
       "id": 25,
-      "title": "Writer utilization (lock held, s per s; 1 = saturated)",
+      "title": "Pool connections (all replicas)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -825,7 +825,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -837,14 +837,14 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(wallet_db_transaction_duration_seconds_sum[1m]))",
-          "legendFormat": "all replicas"
+          "expr": "sum by (state) (wallet_db_pool_connections)",
+          "legendFormat": "{{state}}"
         }
       ]
     },
     {
       "id": 26,
-      "title": "Database and WAL size",
+      "title": "Database size",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -870,8 +870,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (file) (wallet_db_file_bytes)",
-          "legendFormat": "{{file}}"
+          "expr": "max(wallet_db_size_bytes)",
+          "legendFormat": "wallet"
         }
       ]
     },

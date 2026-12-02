@@ -16,29 +16,29 @@ const depositBodySchema = z.strictObject({ amount: amountSchema });
 export function accountRouter(db: Db): Router {
   const router = Router();
 
-  router.post('/', (req, res) => {
-    const account = createAccount(db);
+  router.post('/', async (req, res) => {
+    const account = await createAccount(db);
     req.log.info({ event: 'account.created', accountId: account.id }, 'account created');
     res.status(201).json({ ...account, currency: CURRENCY });
   });
 
-  router.get('/:accountId/balance', (req, res) => {
-    const account = getAccount(db, req.params.accountId);
+  router.get('/:accountId/balance', async (req, res) => {
+    const account = await getAccount(db, req.params.accountId);
     res.json({ accountId: account.id, balance: account.balance, currency: CURRENCY });
   });
 
-  router.post('/:accountId/deposit', (req, res) => {
+  router.post('/:accountId/deposit', async (req, res) => {
     const { accountId } = req.params;
     const key = readIdempotencyKey(req);
     const { amount } = parseOrThrow(depositBodySchema, req.body);
 
-    const result = runIdempotent(
+    const result = await runIdempotent(
       db,
       'deposit',
       key,
       fingerprint('deposit', { accountId, amount }),
-      () => {
-        const record = deposit(db, accountId, amount);
+      async (tx) => {
+        const record = await deposit(tx, accountId, amount);
         return {
           status: 201,
           body: {

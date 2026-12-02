@@ -185,14 +185,14 @@ line(8, [
   },
 ]);
 
-row('Database (SQLite: one connection per replica, one writer per host)');
+row('Database (PostgreSQL: one connection pool per replica)');
 line(8, [
   {
-    title: 'Write-lock wait P50 / P95 / P99 ("pool wait")',
+    title: 'Pool acquire wait P50 / P95 / P99',
     w: 8,
     unit: 's',
     targets: [0.5, 0.95, 0.99].map((q) => [
-      `histogram_quantile(${q}, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[1m])))`,
+      `histogram_quantile(${q}, sum by (le) (rate(wallet_db_pool_acquire_seconds_bucket[1m])))`,
       `p${q * 100}`,
     ]),
   },
@@ -216,22 +216,22 @@ line(8, [
 ]);
 line(8, [
   {
-    title: 'SQLITE_BUSY per s ("pool exhausted")',
+    title: 'BUSY per s (pool exhausted / lock or statement timeout)',
     w: 8,
     unit: 'ops',
     targets: [['sum by (operation) (rate(wallet_db_busy_total[1m]))', '{{operation}}']],
   },
   {
-    title: 'Writer utilization (lock held, s per s; 1 = saturated)',
+    title: 'Pool connections (all replicas)',
     w: 8,
-    unit: 'percentunit',
-    targets: [['sum(rate(wallet_db_transaction_duration_seconds_sum[1m]))', 'all replicas']],
+    unit: 'short',
+    targets: [['sum by (state) (wallet_db_pool_connections)', '{{state}}']],
   },
   {
-    title: 'Database and WAL size',
+    title: 'Database size',
     w: 8,
     unit: 'bytes',
-    targets: [['max by (file) (wallet_db_file_bytes)', '{{file}}']],
+    targets: [['max(wallet_db_size_bytes)', 'wallet']],
   },
 ]);
 

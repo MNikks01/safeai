@@ -1,42 +1,53 @@
 import { performance } from 'node:perf_hooks';
-import { SqliteError } from 'better-sqlite3';
+import pg from 'pg';
 import {
   dbBusyTotal,
-  dbLockWait,
+  dbPoolAcquire,
   dbTransactionDuration,
   dbTransactionsTotal,
 } from '../observability/metrics';
-import type { Db } from './database';
+import { isBusyError, type Queryable } from './database';
 
 /**
- * Runs `fn` in a BEGIN IMMEDIATE transaction and records lock wait, lock hold time and the
- * commit/rollback outcome. Any throw rolls back. When already inside a transaction, `fn`
- * joins it: the outer transaction owns commit/rollback and the metrics.
+ * Runs `fn` in a transaction on one pooled connection and records pool wait, transaction
+ * duration and the commit/rollback outcome. Any throw rolls back. When given a client that
+ * is already inside a transaction, `fn` joins it: the outer transaction owns commit/rollback
+ * and the metrics.
  */
-export function runTransaction<T>(db: Db, operation: string, fn: () => T): T {
-  if (db.inTransaction) return fn();
+export async function runTransaction<T>(
+  db: Queryable,
+  operation: string,
+  fn: (tx: pg.PoolClient) => Promise<T>,
+): Promise<T> {
+  if (!(db instanceof pg.Pool)) return fn(db);
 
   const waitStart = performance.now();
+  let client: pg.PoolClient;
   try {
-    db.exec('BEGIN IMMEDIATE'); // blocks up to busy_timeout for the write lock
+    client = await db.connect();
   } catch (err) {
-    if (err instanceof SqliteError && err.code.startsWith('SQLITE_BUSY'))
-      dbBusyTotal.inc({ operation });
+    if (isBusyError(err)) dbBusyTotal.inc({ operation });
     throw err;
   }
-  dbLockWait.observe({ operation }, (performance.now() - waitStart) / 1000);
+  dbPoolAcquire.observe({ operation }, (performance.now() - waitStart) / 1000);
 
   const held = dbTransactionDuration.startTimer({ operation });
+  let broken = false;
   try {
-    const result = fn();
-    db.exec('COMMIT');
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
     held({ outcome: 'commit' });
     dbTransactionsTotal.inc({ operation, outcome: 'commit' });
     return result;
   } catch (err) {
-    if (db.inTransaction) db.exec('ROLLBACK');
+    // A connection that cannot even roll back is destroyed instead of returned to the pool.
+    await client.query('ROLLBACK').catch(() => (broken = true));
     held({ outcome: 'rollback' });
     dbTransactionsTotal.inc({ operation, outcome: 'rollback' });
+    if (isBusyError(err)) dbBusyTotal.inc({ operation });
     throw err;
+  } finally {
+    client.release(broken);
   }
 }

@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import client from 'prom-client';
 import type { Db } from '../db/database';
@@ -32,17 +31,17 @@ new client.Gauge({
   },
 });
 
-// ---------- Database (single SQLite connection per replica, single writer per host) ----------
-export const dbLockWait = new client.Histogram({
-  name: 'wallet_db_lock_wait_seconds',
-  help: 'Time waiting to acquire the SQLite write lock (BEGIN IMMEDIATE); the "pool wait" equivalent',
+// ---------- Database (PostgreSQL, one connection pool per replica) ----------
+export const dbPoolAcquire = new client.Histogram({
+  name: 'wallet_db_pool_acquire_seconds',
+  help: 'Time waiting for a free pooled connection before a write transaction',
   labelNames: ['operation'] as const,
   buckets: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5],
 });
 
 export const dbTransactionDuration = new client.Histogram({
   name: 'wallet_db_transaction_duration_seconds',
-  help: 'Time the write lock was held, from lock acquired to COMMIT/ROLLBACK',
+  help: 'Write transaction duration, from BEGIN to COMMIT/ROLLBACK (row locks are held this long)',
   labelNames: ['operation', 'outcome'] as const,
   buckets: [0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5],
 });
@@ -55,7 +54,7 @@ export const dbTransactionsTotal = new client.Counter({
 
 export const dbBusyTotal = new client.Counter({
   name: 'wallet_db_busy_total',
-  help: 'SQLITE_BUSY: write lock not acquired within busy_timeout ("pool exhausted" equivalent)',
+  help: 'Transactions failed by pool exhaustion, lock_timeout or statement_timeout (answered 503)',
   labelNames: ['operation'] as const,
 });
 
@@ -98,7 +97,8 @@ const DB_GAUGES = [
   'wallet_total_balance_paise',
   'wallet_total_deposits_paise',
   'wallet_accounts',
-  'wallet_db_file_bytes',
+  'wallet_db_size_bytes',
+  'wallet_db_pool_connections',
 ] as const;
 
 /**
@@ -108,57 +108,79 @@ const DB_GAUGES = [
 export function registerDbGauges(db: Db): void {
   for (const name of DB_GAUGES) registry.removeSingleMetric(name);
 
-  const totals = () =>
-    db
-      .prepare(
-        `SELECT (SELECT COALESCE(SUM(balance), 0) FROM accounts) AS balances,
-                (SELECT COALESCE(SUM(amount), 0) FROM deposits) AS deposits,
-                (SELECT COUNT(*) FROM accounts) AS accounts`,
-      )
-      .get() as { balances: number; deposits: number; accounts: number };
+  type Snapshot = {
+    balances: number;
+    deposits: number;
+    accounts: number;
+    bytes: number;
+    pool: { total: number; idle: number; waiting: number };
+  };
+  // Gauges collected in one scrape share one query.
+  let inFlight: Promise<Snapshot> | undefined;
+  const snapshot = (): Promise<Snapshot> =>
+    (inFlight ??= (async () => {
+      // Sampled before the query, which would otherwise count itself as an in-use connection.
+      const pool = { total: db.totalCount, idle: db.idleCount, waiting: db.waitingCount };
+      try {
+        // SUM(bigint) is NUMERIC in Postgres; cast back so pg parses it as a number.
+        const { rows } = await db.query<Omit<Snapshot, 'pool'>>(
+          `SELECT (SELECT COALESCE(SUM(balance), 0) FROM accounts)::bigint AS balances,
+                  (SELECT COALESCE(SUM(amount), 0) FROM deposits)::bigint AS deposits,
+                  (SELECT COUNT(*) FROM accounts) AS accounts,
+                  pg_database_size(current_database()) AS bytes`,
+        );
+        return { ...(rows[0] as Omit<Snapshot, 'pool'>), pool };
+      } finally {
+        inFlight = undefined;
+      }
+    })());
 
   // Reconciliation: transfers must never change SUM(balances), so drift must always be 0.
   new client.Gauge({
     name: 'wallet_ledger_drift_paise',
     help: 'SUM(account balances) - SUM(deposits); must always be 0',
-    collect() {
-      const t = totals();
+    async collect() {
+      const t = await snapshot();
       this.set(t.balances - t.deposits);
     },
   });
   new client.Gauge({
     name: 'wallet_total_balance_paise',
     help: 'SUM(account balances)',
-    collect() {
-      this.set(totals().balances);
+    async collect() {
+      this.set((await snapshot()).balances);
     },
   });
   new client.Gauge({
     name: 'wallet_total_deposits_paise',
     help: 'SUM(deposits): all money that entered the system',
-    collect() {
-      this.set(totals().deposits);
+    async collect() {
+      this.set((await snapshot()).deposits);
     },
   });
   new client.Gauge({
     name: 'wallet_accounts',
     help: 'Number of accounts',
-    collect() {
-      this.set(totals().accounts);
+    async collect() {
+      this.set((await snapshot()).accounts);
     },
   });
   new client.Gauge({
-    name: 'wallet_db_file_bytes',
-    help: 'Size of the SQLite database and WAL files',
-    labelNames: ['file'] as const,
-    collect() {
-      if (db.memory) return;
-      for (const [file, path] of [
-        ['db', db.name],
-        ['wal', `${db.name}-wal`],
-      ] as const) {
-        this.set({ file }, fs.existsSync(path) ? fs.statSync(path).size : 0);
-      }
+    name: 'wallet_db_size_bytes',
+    help: 'Size of the PostgreSQL database on disk',
+    async collect() {
+      this.set((await snapshot()).bytes);
+    },
+  });
+  new client.Gauge({
+    name: 'wallet_db_pool_connections',
+    help: 'Pool connections on this replica: total open, idle, and requests waiting for one',
+    labelNames: ['state'] as const,
+    async collect() {
+      const { pool } = await snapshot();
+      this.set({ state: 'total' }, pool.total);
+      this.set({ state: 'idle' }, pool.idle);
+      this.set({ state: 'waiting' }, pool.waiting);
     },
   });
 }

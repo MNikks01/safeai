@@ -1,5 +1,5 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express';
-import { SqliteError } from 'better-sqlite3';
+import { isBusyError, isCheckViolation } from '../db/database';
 import { requestErrorsTotal } from '../observability/metrics';
 import { AppError } from '../utils/errors';
 
@@ -43,7 +43,7 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     return;
   }
 
-  if (err instanceof SqliteError && err.code === 'SQLITE_CONSTRAINT_CHECK') {
+  if (isCheckViolation(err)) {
     requestErrorsTotal.inc({ code: 'CONSTRAINT_VIOLATION' });
     req.log.warn({ err }, 'constraint violation');
     // Last line of defence, e.g. a balance that would exceed the maximum.
@@ -53,7 +53,7 @@ export const errorHandler: ErrorRequestHandler = (err: unknown, req, res, _next)
     return;
   }
 
-  if (err instanceof SqliteError && err.code.startsWith('SQLITE_BUSY')) {
+  if (isBusyError(err)) {
     requestErrorsTotal.inc({ code: 'BUSY' });
     req.log.error({ err }, 'database busy');
     res
