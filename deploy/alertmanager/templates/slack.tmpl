@@ -1,0 +1,14 @@
+{{ define "slack.wallet.color" }}{{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}danger{{ else }}warning{{ end }}{{ else }}good{{ end }}{{ end }}
+
+{{ define "slack.wallet.title" -}}
+[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})
+{{- end }}
+
+{{ define "slack.wallet.text" -}}
+{{ range .Alerts -}}
+*{{ .Annotations.summary }}*
+{{ if .Labels.instance }}• instance: `{{ .Labels.instance }}`
+{{ end }}• since: {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}{{ if eq .Status "resolved" }} • resolved: {{ .EndsAt.Format "15:04:05 MST" }}{{ end }}
+• <{{ .GeneratorURL }}|Prometheus query> • <http://localhost:3001/d/wallet-api|Grafana dashboard>
+{{ end -}}
+{{- end }}

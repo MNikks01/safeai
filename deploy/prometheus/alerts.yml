@@ -1,0 +1,96 @@
+# Thresholds that mention 0.5 CPU / 256MiB match the api limits in docker-compose.yml.
+groups:
+  - name: wallet-correctness
+    rules:
+      - alert: LedgerDrift
+        expr: max(wallet_ledger_drift_paise) != 0
+        labels: { severity: critical }
+        annotations:
+          summary: 'Money was created or destroyed: SUM(balances) - SUM(deposits) = {{ $value }}'
+
+  - name: availability
+    rules:
+      - alert: ReplicaDown
+        expr: up{job="wallet-api"} == 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: 'Replica {{ $labels.instance }} is not responding to scrapes'
+      - alert: NoReplicas
+        expr: sum(up{job="wallet-api"}) == 0 or absent(up{job="wallet-api"})
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: No API replica is up
+      - alert: LoadBalancerDown
+        expr: nginx_up == 0 or absent(nginx_up)
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: nginx load balancer is not reachable
+
+  - name: api
+    rules:
+      - alert: HighServerErrorRate
+        expr: |
+          sum(rate(http_request_duration_seconds_count{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_request_duration_seconds_count[5m])), 1e-9) > 0.01
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: More than 1% of requests return 5xx
+      - alert: HighTransferLatency
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{route="/transfers/"}[5m]))) > 0.25
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: p99 transfer latency above 250ms
+
+  - name: saturation
+    rules:
+      - alert: EventLoopSaturated
+        expr: nodejs_eventloop_utilization{job="wallet-api"} > 0.9
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.instance }} event loop >90% busy: scale out (more replicas)'
+      - alert: HighEventLoopLag
+        expr: nodejs_eventloop_lag_p99_seconds{job="wallet-api"} > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.instance }} event loop p99 lag above 100ms'
+      - alert: CpuNearLimit
+        expr: rate(process_cpu_seconds_total{job="wallet-api"}[2m]) / 0.5 > 0.8
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.instance }} using >80% of its CPU limit'
+      - alert: MemoryNearLimit
+        expr: process_resident_memory_bytes{job="wallet-api"} / (256 * 1024 * 1024) > 0.8
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: '{{ $labels.instance }} RSS above 80% of its memory limit'
+
+  - name: database
+    rules:
+      - alert: DatabaseBusy
+        expr: sum(increase(wallet_db_busy_total[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: SQLite write lock not acquired within busy_timeout (writer saturated)
+      - alert: WriteLockContention
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(wallet_db_lock_wait_seconds_bucket[5m]))) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: p95 write-lock wait above 50ms; the single SQLite writer is the bottleneck
+      - alert: WalTooLarge
+        expr: max(wallet_db_file_bytes{file="wal"}) > 64 * 1024 * 1024
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: WAL above 64MiB; checkpoints are not keeping up

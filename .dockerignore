@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+coverage
+tests
+.env
+*.db
+*.db-wal
+*.db-shm
+.git
+README.md
